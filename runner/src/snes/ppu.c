@@ -399,6 +399,13 @@ void PpuSetWsHudOamShift(Ppu *ppu, uint8_t nslots) {
   PpuSetWsHudOamShiftRange(ppu, 0, nslots);
 }
 
+void PpuSetWsHudOamMask(Ppu *ppu, const uint8_t *mask) {
+  if (mask)
+    memcpy(ppu->wsHudOamMask, mask, sizeof ppu->wsHudOamMask);
+  else
+    memset(ppu->wsHudOamMask, 0, sizeof ppu->wsHudOamMask);
+}
+
 void PpuSetWsHudOamShiftRange(Ppu *ppu, uint8_t first_slot, uint8_t nslots) {
   if (first_slot >= 128 || nslots == 0) {
     ppu->wsHudOamFirstSlot = 0;
@@ -2304,6 +2311,8 @@ static bool PpuWidescreenHudOamSlot(Ppu *ppu, uint8_t index, uint8_t y) {
       (y >= 224 || y < ppu->wsHudOamHeight);
   if (!hud_y)
     return false;
+  if (ppu->wsHudOamMask[slot >> 3] & (1u << (slot & 7)))
+    return true;
   if (ppu->wsHudOamSlots &&
       slot >= ppu->wsHudOamFirstSlot &&
       slot < ppu->wsHudOamFirstSlot + ppu->wsHudOamSlots)
@@ -2325,6 +2334,9 @@ static int PpuAdjustWidescreenHudOamX(Ppu *ppu, uint8_t index, uint8_t y,
       x -= left_extra;
     else if (x >= ppu->wsHudRightStart && x < 256)
       x += right_extra;
+    /* HUD sprites are screen-fixed: the presentation bias shifts the world
+     * view, not the screen, so it must not move them. */
+    return x;
   }
   return x - ppu->wsPresentationXBias;
 }

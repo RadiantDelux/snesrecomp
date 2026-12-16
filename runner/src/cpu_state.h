@@ -34,6 +34,13 @@ typedef void (*CpuStageWindowStoreHook)(uint32_t ram_off, uint32_t pc24);
 extern uint32_t g_interp816_cur_pc;
 void cpu_set_stage_window_store_hook(CpuStageWindowStoreHook hook);
 
+/* Optional host observer for CPU stores into one flat WRAM range [lo, hi].
+ * Called once per written byte after the store, e.g. to attribute OAM shadow
+ * entries to the routine that built them. NULL hook disables it. */
+typedef void (*CpuWramStoreWatchHook)(uint32_t ram_off);
+void cpu_set_wram_store_watch(uint32_t lo, uint32_t hi,
+                              CpuWramStoreWatchHook hook);
+
 /* Canonical flat g_ram offset for full WRAM and its low-bank mirrors.
  * Returns -1 when the address is not WRAM. Keep every runtime observer on
  * this helper so tracing and memory access cannot disagree about aliases. */

@@ -279,6 +279,9 @@ struct Ppu {
   /* Host-only presentation-camera correction. It shifts decoded OBJ X but
    * is outside the serialized PPU snapshot and never affects game logic. */
   int16_t wsPresentationXBias;
+  // Exact per-slot HUD OAM membership (see PpuSetWsHudOamMask): bit N of
+  // byte N/8 marks OAM slot N as screen-fixed HUD. All zero = off.
+  uint8_t wsHudOamMask[16];
 
   // Host-only widescreen state; excluded from savestates and cleared by reset.
   PpuWidescreenLineEnhancer *widescreenLineEnhancer;
@@ -528,6 +531,11 @@ void PpuSetWsHudOamShiftRange(Ppu *ppu, uint8_t first_slot, uint8_t nslots);
  * For sprite HUDs whose elements live outside the game's fixed HUD OAM
  * reserve. nslots 0 disables. Publish every frame like the first range. */
 void PpuSetWsHudOamShiftRange2(Ppu *ppu, uint8_t first_slot, uint8_t nslots);
+/* Exact HUD OAM slot set (16 bytes, bit N of byte N/8 = OAM slot N), for
+ * games whose HUD sprites share OAM with the playfield at varying slots.
+ * Shares the band/edge thresholds with the slot ranges. NULL clears it.
+ * Publish every frame like the ranges. */
+void PpuSetWsHudOamMask(Ppu *ppu, const uint8_t *mask);
 
 // Publish this frame's OAM right-margin hints (see wsOamRightHintStrict).
 // `hints` is a 128-bit set (16 bytes, bit N of byte N/8 = OAM slot N), or
