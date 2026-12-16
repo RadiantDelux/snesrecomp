@@ -296,6 +296,7 @@ static inline void PpuResetLayerPolicies(Ppu *ppu) {
   ppu->wsLayerMirror = 0;
   ppu->wsLayerRepeat = 0;
   ppu->wsMirrorAxisMask = 0;
+  ppu->wsMirrorAxisBlankMask = 0;
   memset(ppu->wsMirrorAxisLeft, 0, sizeof(ppu->wsMirrorAxisLeft));
   memset(ppu->wsMirrorAxisRight, 0, sizeof(ppu->wsMirrorAxisRight));
   memset(ppu->wsClampY0, 0, sizeof(ppu->wsClampY0));
@@ -327,7 +328,7 @@ int PpuWsExtraOverride(void) {
   return s_ov;
 }
 
-void PpuSetExtraSpace(Ppu *ppu, uint8_t extra) {
+void PpuSetExtraSpace(Ppu *ppu, uint16_t extra) {
   if (extra > kPpuExtraLeftRight)
     extra = kPpuExtraLeftRight;
   // Symmetric border: equal columns added on each side. extraLeftRight is the
@@ -339,7 +340,7 @@ void PpuSetExtraSpace(Ppu *ppu, uint8_t extra) {
   PpuResetLayerPolicies(ppu);
 }
 
-void PpuSetExtraSpaceCentered(Ppu *ppu, uint8_t budget) {
+void PpuSetExtraSpaceCentered(Ppu *ppu, uint16_t budget) {
   if (budget > kPpuExtraLeftRight)
     budget = kPpuExtraLeftRight;
   // Render only the authentic 256 columns but keep the centering budget so the
@@ -358,8 +359,8 @@ void PpuSetExtraSideSpace(Ppu *ppu, int left, int right, int bottom) {
   // the line renderer's window edges stay inside the priority buffers, bottom
   // clamps to the 16px overscan band. See ppu.h for the symmetric-vs-dynamic
   // distinction.
-  ppu->extraLeftCur = (uint8_t)IntMin(IntMax(left, 0), ppu->extraLeftRight);
-  ppu->extraRightCur = (uint8_t)IntMin(IntMax(right, 0), ppu->extraLeftRight);
+  ppu->extraLeftCur = (uint16_t)IntMin(IntMax(left, 0), ppu->extraLeftRight);
+  ppu->extraRightCur = (uint16_t)IntMin(IntMax(right, 0), ppu->extraLeftRight);
   ppu->extraBottomCur = (uint8_t)IntMin(IntMax(bottom, 0), 16);
 }
 
@@ -406,6 +407,13 @@ void PpuSetWsHudOamMask(Ppu *ppu, const uint8_t *mask) {
     memset(ppu->wsHudOamMask, 0, sizeof ppu->wsHudOamMask);
 }
 
+void PpuSetWsHudOamCenterMask(Ppu *ppu, const uint8_t *mask) {
+  if (mask)
+    memcpy(ppu->wsHudOamCenterMask, mask, sizeof ppu->wsHudOamCenterMask);
+  else
+    memset(ppu->wsHudOamCenterMask, 0, sizeof ppu->wsHudOamCenterMask);
+}
+
 void PpuSetWsHudOamShiftRange(Ppu *ppu, uint8_t first_slot, uint8_t nslots) {
   if (first_slot >= 128 || nslots == 0) {
     ppu->wsHudOamFirstSlot = 0;
@@ -439,6 +447,15 @@ void PpuWsSetOamRightHints(Ppu *ppu, const uint8_t *hints) {
   } else {
     ppu->wsOamRightHintStrict = 0;
     memset(ppu->wsOamRightHint, 0, sizeof(ppu->wsOamRightHint));
+  }
+}
+
+void PpuWsSetOamFullX(Ppu *ppu, const int16_t *x, const uint8_t *valid) {
+  if (x && valid) {
+    memcpy(ppu->wsOamFullX, x, sizeof(ppu->wsOamFullX));
+    memcpy(ppu->wsOamFullXValid, valid, sizeof(ppu->wsOamFullXValid));
+  } else {
+    memset(ppu->wsOamFullXValid, 0, sizeof(ppu->wsOamFullXValid));
   }
 }
 
@@ -491,6 +508,15 @@ void PpuSetWidescreenLayerMirrorAxis(Ppu *ppu, uint8_t layer, int left_axis,
   ppu->wsMirrorAxisLeft[layer] = (int16_t)left_axis;
   ppu->wsMirrorAxisRight[layer] = (int16_t)right_axis;
   ppu->wsMirrorAxisMask |= (uint8_t)(1u << layer);
+}
+
+void PpuSetWidescreenLayerAxisBlank(Ppu *ppu, uint8_t layer, bool blank) {
+  if (layer >= 4)
+    return;
+  if (blank)
+    ppu->wsMirrorAxisBlankMask |= (uint8_t)(1u << layer);
+  else
+    ppu->wsMirrorAxisBlankMask &= (uint8_t)~(1u << layer);
 }
 
 void PpuSetWidescreenLayerClampBand(Ppu *ppu, uint8_t layer, uint8_t y0,
@@ -1678,14 +1704,19 @@ static void PpuMergeAxisMirroredBackground(Ppu *ppu, PpuPixelPrioBufs *dstbuf,
   // outward from that line but rewrites margin columns only.
   const int left_end = IntMin(left_axis, 0);
   const int right_start = IntMax(right_axis, kPpuXPixels);
+  const bool blank = (ppu->wsMirrorAxisBlankMask & (1u << layer)) != 0;
   for (int x = lo; x < left_end && x < hi; x++) {
     const int sx = 2 * left_axis - 1 - x;
-    if (sx >= lo && sx < hi)
+    if (blank)
+      src[x + kPpuExtraLeftRight] = 0;
+    else if (sx >= lo && sx < hi)
       src[x + kPpuExtraLeftRight] = src[sx + kPpuExtraLeftRight];
   }
   for (int x = IntMax(right_start, lo); x < hi; x++) {
     const int sx = 2 * right_axis - 1 - x;
-    if (sx >= lo && sx < hi)
+    if (blank)
+      src[x + kPpuExtraLeftRight] = 0;
+    else if (sx >= lo && sx < hi)
       src[x + kPpuExtraLeftRight] = src[sx + kPpuExtraLeftRight];
   }
   for (int x = lo; x < hi; x++) {
@@ -2330,6 +2361,9 @@ static int PpuAdjustWidescreenHudOamX(Ppu *ppu, uint8_t index, uint8_t y,
   const int right_extra =
       full_budget ? ppu->extraLeftRight : ppu->extraRightCur;
   if (PpuWidescreenHudOamSlot(ppu, index, y)) {
+    const uint8_t slot = index >> 1;
+    if (ppu->wsHudOamCenterMask[slot >> 3] & (1u << (slot & 7)))
+      return x;
     if (x >= 0 && x < ppu->wsHudLeftEnd)
       x -= left_extra;
     else if (x >= ppu->wsHudRightStart && x < 256)
@@ -2344,10 +2378,25 @@ static int PpuAdjustWidescreenHudOamX(Ppu *ppu, uint8_t index, uint8_t y,
 static int PpuDecodeOamX(Ppu *ppu, uint8_t index) {
   int x = ppu->oam[index] & 0xff;
   x |= ((ppu->highOam[index >> 3] >> (index & 7)) & 1) << 8;
-  if (x >= 256 + ppu->extraRightCur) {
+  /* OAM is addressed in 16-bit words: slot = index / 2. */
+  const int slot = index >> 1;
+  /* Match the low byte only: DKC sets the X high bit of some large tiles as
+   * an off-screen flag rather than as bit 8, so the 9 bits can disagree with
+   * the X the game computed while the low byte still identifies the store. */
+  if ((ppu->wsOamFullXValid[slot >> 3] & (1u << (slot & 7))) &&
+      ((ppu->wsOamFullX[slot] ^ x) & 0xff) == 0)
+    return ppu->wsOamFullX[slot];
+  /* The 9-bit X covers 512 positions; split them at the right edge of the
+   * live view. World sprites are later shifted by the presentation bias, so
+   * that edge sits at 256 + right margin + bias in OAM coordinates. Using the
+   * unbiased edge wrapped the right part of the view to the left, cutting
+   * sprites in half and popping objects in late. */
+  int right_edge = 256 + ppu->extraRightCur + ppu->wsPresentationXBias;
+  if (right_edge < 256) right_edge = 256;
+  if (right_edge > 511) right_edge = 511;
+  if (x >= right_edge) {
     x -= 512;
   } else if (x >= 256 && ppu->wsOamRightHintStrict) {
-    int slot = index >> 1;
     if (!(ppu->wsOamRightHint[slot >> 3] & (1u << (slot & 7))))
       x -= 512;
   }

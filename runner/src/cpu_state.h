@@ -38,6 +38,9 @@ void cpu_set_stage_window_store_hook(CpuStageWindowStoreHook hook);
  * Called once per written byte after the store, e.g. to attribute OAM shadow
  * entries to the routine that built them. NULL hook disables it. */
 typedef void (*CpuWramStoreWatchHook)(uint32_t ram_off);
+/* Stores through the WMDATA port ($2180) bypass cpu_write8; the bus reports
+ * them here so the store watch still sees them. */
+void cpu_notify_wram_port_store(uint32_t off);
 void cpu_set_wram_store_watch(uint32_t lo, uint32_t hi,
                               CpuWramStoreWatchHook hook);
 

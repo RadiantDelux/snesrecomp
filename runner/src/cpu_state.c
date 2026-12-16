@@ -60,6 +60,10 @@ static inline void cpu_wram_store_watch(int off) {
         g_wram_store_watch_hook((uint32_t)off);
 }
 
+void cpu_notify_wram_port_store(uint32_t off) {
+    cpu_wram_store_watch((int)off);
+}
+
 /* ── Scoped write-log ring (dev, env-gated) ────────────────────────────────
  * Captures the exact guest write sequence (WRAM + hardware regs) performed
  * while a scope is armed. BOTH engines funnel here: the AOT body calls

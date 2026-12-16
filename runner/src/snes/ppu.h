@@ -31,9 +31,11 @@ enum {
   // Maximum widescreen expansion *per side*, baked into the priority-buffer
   // capacity. This is a compile-time ceiling only; the actual extra columns
   // rendered each frame are the runtime ppu->extraLeftCur/extraRightCur, which
-  // default to 0 (authentic 256-wide output). 96 per side allows up to a
-  // 448-pixel internal width, comfortably past 16:9 at 224 lines.
-  kPpuExtraLeftRight = 96,
+  // default to 0 (authentic 256-wide output). 1024 per side allows up to a
+  // 2304-pixel internal width (about 12:1 at the 7:6 pixel aspect). Past
+  // 448 the 9-bit OAM X is ambiguous; hosts resolve it with
+  // PpuWsSetOamFullX.
+  kPpuExtraLeftRight = 1024,
   // Full internal width of the priority buffers (logical 256 + both borders).
   kPpuBufWidth = kPpuXPixels + kPpuExtraLeftRight * 2,
   // Split-screen games can assign distinct anchor layouts to each viewport.
@@ -189,7 +191,8 @@ struct Ppu {
   // pixel buffer (xbgr)
   // times 2 for even and odd frame
 
-  uint8_t extraLeftCur, extraRightCur, extraLeftRight, extraBottomCur;
+  uint16_t extraLeftCur, extraRightCur, extraLeftRight;
+  uint8_t extraBottomCur;
   // Widescreen BG3 HUD split (see PpuSetWidescreenHudSplit). 0 height = off.
   uint8_t wsHudSplitHeight, wsHudLeftEnd, wsHudRightStart;
   // Widescreen HUD OAM anchor (see PpuSetWsHudOamShiftRange): an OAM slot
@@ -225,6 +228,9 @@ struct Ppu {
   // side of that axis. Bit L of wsMirrorAxisMask enables the pair for BG(L+1).
   uint8_t wsMirrorAxisMask;
   int16_t wsMirrorAxisLeft[4], wsMirrorAxisRight[4];
+  // Bit L: past its axes BG(L+1) is left transparent instead of reflected
+  // (see PpuSetWidescreenLayerAxisBlank).
+  uint8_t wsMirrorAxisBlankMask;
   // Optional scanline bands: clamp or cyclically repeat only [y0,y1).
   uint8_t wsClampY0[4], wsClampY1[4];
   uint8_t wsRepeatY0[4], wsRepeatY1[4];
@@ -257,6 +263,11 @@ struct Ppu {
   // Games publish per NMI via PpuWsSetOamRightHints. 1 bit per OAM slot.
   uint8_t wsOamRightHintStrict;
   uint8_t wsOamRightHint[16];
+  // Full signed X per OAM slot, as the game computed it before packing it
+  // into 9 bits. Used when its low 9 bits still match the slot's X and its
+  // bit is set in wsOamFullXValid. Host presentation state, not saved.
+  int16_t wsOamFullX[128];
+  uint8_t wsOamFullXValid[16];
   uint8_t lastMosaicModulo;
   uint8_t lastBrightnessMult;
   bool lineHasSprites;
@@ -282,6 +293,9 @@ struct Ppu {
   // Exact per-slot HUD OAM membership (see PpuSetWsHudOamMask): bit N of
   // byte N/8 marks OAM slot N as screen-fixed HUD. All zero = off.
   uint8_t wsHudOamMask[16];
+  // Subset of wsHudOamMask kept where the game drew it: screen-fixed but not
+  // pushed toward an edge (see PpuSetWsHudOamCenterMask).
+  uint8_t wsHudOamCenterMask[16];
 
   // Host-only widescreen state; excluded from savestates and cleared by reset.
   PpuWidescreenLineEnhancer *widescreenLineEnhancer;
@@ -463,12 +477,12 @@ bool PpuSetOverlayOamRange(Ppu *ppu, uint8_t first, uint8_t count);
 // kPpuExtraLeftRight). 0 restores authentic 256-wide rendering. The internal
 // render width becomes 256 + 2*extra. Drives the dormant extraLeftCur/
 // extraRightCur/extraLeftRight machinery used by the line renderer.
-void PpuSetExtraSpace(Ppu *ppu, uint8_t extra);
+void PpuSetExtraSpace(Ppu *ppu, uint16_t extra);
 
 // Render authentic 256-wide content centered within a `budget`-per-side wider
 // framebuffer (no border columns drawn). For bounded screens; caller blacks
 // out the side margins to pillarbox.
-void PpuSetExtraSpaceCentered(Ppu *ppu, uint8_t budget);
+void PpuSetExtraSpaceCentered(Ppu *ppu, uint16_t budget);
 
 // Asymmetric per-side widescreen margin (the snesrev/zelda3 model, see
 // attribution in IMPROVEMENTS.md). The centering budget (extraLeftRight) must
@@ -536,6 +550,9 @@ void PpuSetWsHudOamShiftRange2(Ppu *ppu, uint8_t first_slot, uint8_t nslots);
  * Shares the band/edge thresholds with the slot ranges. NULL clears it.
  * Publish every frame like the ranges. */
 void PpuSetWsHudOamMask(Ppu *ppu, const uint8_t *mask);
+/* HUD slots (also set in the HUD mask) that stay at their native screen X:
+ * screen-fixed, without the edge anchoring. NULL clears it. */
+void PpuSetWsHudOamCenterMask(Ppu *ppu, const uint8_t *mask);
 
 // Publish this frame's OAM right-margin hints (see wsOamRightHintStrict).
 // `hints` is a 128-bit set (16 bytes, bit N of byte N/8 = OAM slot N), or
@@ -543,6 +560,10 @@ void PpuSetWsHudOamMask(Ppu *ppu, const uint8_t *mask);
 // Games that stage OAM CPU-side should call this each NMI, after the staging
 // buffer is final and before the frame is presented.
 void PpuWsSetOamRightHints(Ppu *ppu, const uint8_t *hints);
+
+// Publish the full signed X of OAM slots (see wsOamFullX). `valid` is a
+// 128-bit set; NULL clears every slot back to the 9-bit decode.
+void PpuWsSetOamFullX(Ppu *ppu, const int16_t *x, const uint8_t *valid);
 
 // Let BG3 (layer 2) render into the widescreen side margins on scanlines
 // >= from_y, instead of being clamped to the authentic 256-wide region. Pass
@@ -597,6 +618,10 @@ void PpuSetWidescreenLayerRepeat(Ppu *ppu, uint8_t mask);
 // the other layer policies.
 void PpuSetWidescreenLayerMirrorAxis(Ppu *ppu, uint8_t layer, int left_axis,
                                      int right_axis);
+// With blank set, a layer given axes by PpuSetWidescreenLayerMirrorAxis shows
+// nothing past them instead of a reflection, so the layers behind it show
+// through. Reset each frame with the other layer policies.
+void PpuSetWidescreenLayerAxisBlank(Ppu *ppu, uint8_t layer, bool blank);
 
 // Apply clamp, cyclic-repeat, or stretch only on scanlines [y0,y1).
 // y1<=y0 disables. Repeat/stretch bands apply to Mode-1 4bpp and 2bpp

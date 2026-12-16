@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <assert.h>
 #include "snes.h"
+void cpu_notify_wram_port_store(uint32_t off); /* cpu_state.c */
 #include "cpu.h"
 #include "apu.h"
 #include "dma.h"
@@ -235,6 +236,7 @@ void snes_writeBBus(Snes* snes, uint8_t adr, uint8_t val) {
       uint32_t wa = snes->ramAdr & 0x1ffffu;
       uint8_t old = snes->ram[wa];
       snes->ram[wa] = val;
+      cpu_notify_wram_port_store(wa);
 #if SNESRECOMP_TRACE
       snes_trace_direct_wram_write(wa, old, val);
 #endif
