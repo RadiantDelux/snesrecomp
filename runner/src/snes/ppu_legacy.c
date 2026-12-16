@@ -127,6 +127,13 @@ static void ppu_render_pixel(Ppu *ppu, int x, int y) {
     }
     if (!(PPU_pseudoHires(ppu) || PPU_mode(ppu) == 5 || PPU_mode(ppu) == 6)) {
       r2 = r; g2 = g; b2 = b;
+    } else {
+      /* Hi-res: the subscreen supplies the even 512-wide column and the main
+       * screen the odd one. The output is 256 wide, so blend the pair instead
+       * of dropping every other hi-res column. */
+      r = (r + r2) >> 1;
+      g = (g + g2) >> 1;
+      b = (b + b2) >> 1;
     }
   }
   int row = y - 1;
