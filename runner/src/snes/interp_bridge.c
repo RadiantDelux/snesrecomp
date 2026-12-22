@@ -161,11 +161,18 @@ static uint8_t bridge_bus_read(void *mem, uint32_t adr) {
     }
     return value;
 }
+/* Diagnostic switches are read once: the bus hooks run on every bridged
+ * access, and getenv walks the whole environment each call. */
+static int bridge_apu_port_diag(void) {
+    static int armed = -1;
+    if (armed < 0) armed = getenv("SNESRECOMP_APU_PORT_DIAG") != NULL;
+    return armed;
+}
 static void bridge_bus_write(void *mem, uint32_t adr, uint8_t val) {
     bridge_timing_bus(adr);
     g_interp_bridge_write_epoch++;
     CpuState *cpu = (CpuState *)mem;
-    if (getenv("SNESRECOMP_APU_PORT_DIAG") && bridge_is_apu_port(adr)) {
+    if (bridge_apu_port_diag() && bridge_is_apu_port(adr)) {
         static unsigned reports;
         if(reports++<256) fprintf(stderr,"[apu_port] write $%04X=%02X master=%llu\n",
           (unsigned)(uint16_t)adr,val,(unsigned long long)cpu->master_cycles);
@@ -204,7 +211,7 @@ static bool bridge_bus_read_word(void *mem, uint32_t adrl, uint32_t adrh,
     CpuState *cpu = (CpuState *)mem;
     if (bridge_is_apu_port(adrl)) bridge_apu_flush(cpu);
     *out = cpu_read16(cpu, (uint8)((adrl >> 16) & 0xFF), (uint16)(adrl & 0xFFFF));
-    if (getenv("SNESRECOMP_APU_PORT_DIAG") && (uint16_t)adrl == 0x2140) {
+    if (bridge_apu_port_diag() && (uint16_t)adrl == 0x2140) {
         static uint16_t last=0xffff; static unsigned reports;
         if (*out!=last && reports++<256) {
             fprintf(stderr,"[apu_port] read $2140=%04X pc-master=%llu pending=%llu\n",
@@ -233,7 +240,7 @@ static bool bridge_bus_write_word(void *mem, uint32_t adrl, uint32_t adrh,
     bridge_timing_bus(adrh);
     g_interp_bridge_write_epoch++;
     CpuState *cpu = (CpuState *)mem;
-    if (getenv("SNESRECOMP_APU_PORT_DIAG") && bridge_is_apu_port(adrl)) {
+    if (bridge_apu_port_diag() && bridge_is_apu_port(adrl)) {
         static unsigned reports;
         if(reports++<256) fprintf(stderr,"[apu_port] writew $%04X=%04X master=%llu\n",
           (unsigned)(uint16_t)adrl,val,(unsigned long long)cpu->master_cycles);
@@ -666,7 +673,10 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
     in.read_word = bridge_bus_read_word;
     in.write_word = bridge_bus_write_word;
     in.brkHookEnabled = true;
-    const int wlog_state_sync = getenv("SNESRECOMP_WLOG_STATE") != NULL;
+    static int wlog_state_armed = -1;
+    if (wlog_state_armed < 0)
+        wlog_state_armed = getenv("SNESRECOMP_WLOG_STATE") != NULL;
+    const int wlog_state_sync = wlog_state_armed;
 
     sync_cpu_to_interp(cpu, &in);
     in.k  = (uint8)((entry_pc24 >> 16) & 0xFF);
@@ -722,6 +732,16 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
     } QuiescentState;
     QuiescentState qring[64];
     memset(qring, 0, sizeof qring);
+    /* PC and memory epochs of each qring entry, kept apart so the
+     * per-instruction scan can reject entries without touching the full
+     * records. An entry matches only when all three are equal, so the outcome
+     * and the order of the scan are unchanged; a live MMIO poll advances the
+     * read epoch every pass and is rejected here in a few vector compares. */
+    uint32_t qpc[64];
+    uint64_t qwrite[64], qread[64];
+    memset(qpc, 0, sizeof qpc);
+    memset(qwrite, 0, sizeof qwrite);
+    memset(qread, 0, sizeof qread);
 
     const long step_cap = interp_step_cap();
     long steps = 0;
@@ -777,7 +797,14 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
             now.d=in.d; now.mf=in.mf; now.xf=in.xf; now.e=in.e;
             now.write_epoch=g_interp_bridge_write_epoch; now.step=steps;
             now.continuous_read_epoch=s_interp_continuous_read_epoch;
-            for (unsigned qi=0; qi<64; qi++) {
+            uint64_t pc_hits = 0;
+            for (unsigned qi=0; qi<64; qi++)
+                pc_hits |= (uint64_t)(qpc[qi] == now.pc &&
+                                      qwrite[qi] == now.write_epoch &&
+                                      qread[qi] == now.continuous_read_epoch)
+                           << qi;
+            for (unsigned qi=0; pc_hits && qi<64; qi++) {
+                if (!((pc_hits >> qi) & 1u)) continue;
                 QuiescentState *old=&qring[qi];
                 if (old->step && steps-old->step<=64 &&
                     old->pc==now.pc && old->a==now.a && old->x==now.x &&
@@ -808,6 +835,9 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
                 }
             }
             qring[steps & 63]=now;
+            qpc[steps & 63]=now.pc;
+            qwrite[steps & 63]=now.write_epoch;
+            qread[steps & 63]=now.continuous_read_epoch;
         }
         if (s_pre_opcode_hook_count > 0) {
             const uint32_t key = pc_before & 0x7FFFFFu;
@@ -875,8 +905,15 @@ static int _interp_run_core(CpuState *cpu, uint32_t entry_pc24,
          *   LDA abs; BMI/BPL -5
          *   BIT abs; BMI/BPL -5
          * while NMI/IRQ asynchronously changes bit 15. */
-        const uint8_t _poll_op = bridge_bus_read(cpu, pc_before);
-        const uint8_t _poll_branch = bridge_bus_read(cpu, pc_before + 3);
+        /* Every consumer below is gated on yield_pc && !auto_quiescent;
+         * skip the two ROM fetches on the auto-quiescent path, where this
+         * loop runs once per interpreted instruction. They sit outside the
+         * timed opcode window, and the opcode fetch replaces the bus value. */
+        const int _poll_wanted = yield_pc && !auto_quiescent;
+        const uint8_t _poll_op =
+            _poll_wanted ? bridge_bus_read(cpu, pc_before) : 0;
+        const uint8_t _poll_branch =
+            _poll_wanted ? bridge_bus_read(cpu, pc_before + 3) : 0;
         const uint16_t _poll_pc16 = (uint16_t)pc_before;
         const int _secondary_poll_pc =
             _poll_pc16 == 0xE02C || _poll_pc16 == 0xE06B ||

@@ -122,6 +122,11 @@ void dsp_write(Dsp* dsp, uint8_t adr, uint8_t val);
  */
 uint32_t dsp_available(const Dsp* dsp);
 void dsp_peek(const Dsp* dsp, uint32_t offset, int16_t* l, int16_t* r);
+/* Copy `count` interleaved stereo natives starting `offset` past the read
+ * cursor, across the ring wrap. The caller must have checked
+ * offset + count <= dsp_available(). */
+void dsp_peek_block(const Dsp* dsp, uint32_t offset, uint32_t count,
+                    int16_t* out);
 void dsp_advance(Dsp* dsp, uint32_t natives);
 /* Exact-consume block read at the native rate: copies `frames` natives 1:1 and
  * retires exactly `frames`. Returns the count actually copied (< frames when

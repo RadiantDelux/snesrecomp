@@ -596,8 +596,24 @@ void ppu_handleVblank(Ppu* ppu) {
   ppu->frameInterlace = PPU_interlace(ppu); // set if we have a interlaced frame
 }
 
-static inline void ClearBackdrop(PpuPixelPrioBufs *buf) {
-  for (size_t i = 0; i != arraysize(buf->data); i += 4)
+/* Line buffers are sized for the largest supported margin (1024 pixels a
+ * side), but every reader stays inside the configured margin: window spans,
+ * merges, mirrors and the compositor are all bounded by extraLeftRight.
+ * Clearing only that span plus a tile of slack avoids rewriting about 4 KiB
+ * per buffer, several times per line, at ordinary widths. Sprites may still
+ * write a few pixels past the span; nothing reads them. */
+static inline void ClearBackdropSpan(Ppu *ppu, PpuPixelPrioBufs *buf) {
+  int margin = (int)ppu->extraLeftRight + 16;
+  if (margin > kPpuExtraLeftRight) margin = kPpuExtraLeftRight;
+  const size_t begin = (size_t)(kPpuExtraLeftRight - margin) & ~(size_t)3;
+  size_t end = ((size_t)(kPpuExtraLeftRight + kPpuXPixels + margin) + 3) &
+               ~(size_t)3;
+  if (end > arraysize(buf->data)) end = arraysize(buf->data);
+#ifdef PPU_CLEAR_SPAN_POISON_TEST
+  /* Proof build: anything read outside the span wins every priority test. */
+  for (size_t i = 0; i < arraysize(buf->data); i++) buf->data[i] = 0xffff;
+#endif
+  for (size_t i = begin; i < end; i += 4)
     *(uint64*)&buf->data[i] = 0x0500050005000500;
 }
 
@@ -646,7 +662,7 @@ void ppu_runLine(Ppu* ppu, int line) {
     }
 
     // evaluate sprites
-    ClearBackdrop(&ppu->objBuffer);
+    ClearBackdropSpan(ppu, &ppu->objBuffer);
     if (ppu->overlayRenderBuffer[kPpuOverlaySource_Obj])
       memset(&ppu->overlayBuffers[kPpuOverlaySource_Obj], 0,
              sizeof(ppu->overlayBuffers[kPpuOverlaySource_Obj]));
@@ -923,11 +939,15 @@ static void PpuDrawBackground_4bpp(Ppu *ppu, PpuPixelPrioBufs *dstbuf,
                                    uint y, bool sub, uint layer,
                                    PpuZbufType zhi, PpuZbufType zlo) {
   const uint visible_y = y;
+  /* span_ok: the whole 8-pixel tile is inside the viewport. The allowed
+   * region is one interval in screen or source space, so checking the first
+   * and last pixel decides every pixel between them. */
+  bool span_ok = false;
 #define VIEWPORT_ALLOWED(i) \
-  PpuViewportAllows(ppu, layer, \
+  (span_ok || PpuViewportAllows(ppu, layer, \
       (int)(dstz + (i) - dstbuf->data - kPpuExtraLeftRight), \
       (int)(dstz + (i) - dstbuf->data - kPpuExtraLeftRight) + \
-          ws_bias[windex])
+          ws_bias[windex]))
 #define DO_PIXEL(i) do { \
   pixel = (bits >> i) & 1 | (bits >> (7 + i)) & 2 | (bits >> (14 + i)) & 4 | (bits >> (21 + i)) & 8; \
   if (VIEWPORT_ALLOWED(i) && (bits & (0x01010101 << i)) && z > dstz[i]) dstz[i] = z + pixel; } while (0)
@@ -968,7 +988,13 @@ static void PpuDrawBackground_4bpp(Ppu *ppu, PpuPixelPrioBufs *dstbuf,
   const int native_left = ws_shadow ? WsShadowNativeLeft(layer) : 0;
   const int native_right =
       ws_shadow ? WsShadowNativeRight(layer) : kPpuXPixels;
-#define WS_TILE(t, sx, span) (ws_shadow ? WsShadowTileDebug(layer, (sx), (int)visible_y, (span), y, (uint16_t)ppu->hScroll[layer], (uint16_t)(tp - ppu->vram), (uint16_t)(t)) : (uint32)(t))
+  /* WsShadowTileDebug returns the cartridge tile untouched, with no
+   * accounting, for any chunk inside [native_left, native_right) at its own
+   * chunk width (the span, or at most a 16-pixel big tile). Skip the call for
+   * those, which are most of every line. */
+#define WS_TILE_NATIVE(sx, span) \
+  ((sx) >= native_left && (sx) + IntMax((int)(span), 16) <= native_right)
+#define WS_TILE(t, sx, span) (ws_shadow && !WS_TILE_NATIVE(sx, span) ? WsShadowTileDebug(layer, (sx), (int)visible_y, (span), y, (uint16_t)ppu->hScroll[layer], (uint16_t)(tp - ppu->vram), (uint16_t)(t)) : (uint32)(t))
   for (size_t windex = 0; windex < win.nr; windex++) {
     if (win.bits & (1 << windex))
       continue;  // layer is disabled for this window part
@@ -1040,6 +1066,11 @@ static void PpuDrawBackground_4bpp(Ppu *ppu, PpuPixelPrioBufs *dstbuf,
       PpuZbufType z = (tile & 0x2000) ? zhi : zlo;
       uint32 bits = READ_BITS(ta, tile & 0x3ff);
       if (bits) {
+        const int span_x = (int)(dstz - dstbuf->data - kPpuExtraLeftRight);
+        span_ok =
+            PpuViewportAllows(ppu, layer, span_x, span_x + ws_bias[windex]) &&
+            PpuViewportAllows(ppu, layer, span_x + 7,
+                              span_x + 7 + ws_bias[windex]);
         z += ((tile & 0x1c00) >> kPaletteShift);
         if (tile & 0x4000) {
           DO_PIXEL(0); DO_PIXEL(1); DO_PIXEL(2); DO_PIXEL(3);
@@ -1048,6 +1079,7 @@ static void PpuDrawBackground_4bpp(Ppu *ppu, PpuPixelPrioBufs *dstbuf,
           DO_PIXEL_HFLIP(0); DO_PIXEL_HFLIP(1); DO_PIXEL_HFLIP(2); DO_PIXEL_HFLIP(3);
           DO_PIXEL_HFLIP(4); DO_PIXEL_HFLIP(5); DO_PIXEL_HFLIP(6); DO_PIXEL_HFLIP(7);
         }
+        span_ok = false;
       }
       dstz += 8, w -= 8, ws_sx += 8;
     }
@@ -1079,6 +1111,7 @@ static void PpuDrawBackground_4bpp(Ppu *ppu, PpuPixelPrioBufs *dstbuf,
       }
     }
   }
+#undef WS_TILE_NATIVE
 #undef WS_TILE
 #undef READ_BITS
 #undef DO_PIXEL
@@ -1646,9 +1679,11 @@ static void PpuMergePaddedBackground(Ppu *ppu, PpuPixelPrioBufs *dstbuf,
   const PpuZbufType *src = layerbuf->data;
   int left_extra = full_budget ? ppu->extraLeftRight : ppu->extraLeftCur;
   int right_extra = full_budget ? ppu->extraLeftRight : ppu->extraRightCur;
+  /* Unconditional max stores the same values and lets the compiler vectorize. */
   for (int x = 0; x < kPpuXPixels; x++) {
     int i = x + kPpuExtraLeftRight;
-    if (src[i] > dst[i]) dst[i] = src[i];
+    const PpuZbufType d = dst[i], s = src[i];
+    dst[i] = s > d ? s : d;
   }
   for (int x = -left_extra; x < 0; x++) {
     int di = x + kPpuExtraLeftRight;
@@ -1749,7 +1784,7 @@ static void PpuDrawBackground_4bpp_policy(Ppu *ppu, PpuPixelPrioBufs *dstbuf,
   }
 
   PpuPixelPrioBufs layerbuf;
-  ClearBackdrop(&layerbuf);
+  ClearBackdropSpan(ppu, &layerbuf);
   if (PPU_bigTiles(ppu, layer))
     PpuDrawBackgroundBig(ppu, &layerbuf, y, sub, layer, 4, zhi, zlo, mosaic);
   else if (mosaic)
@@ -1794,7 +1829,7 @@ static void PpuDrawBackground_2bpp_policy(Ppu *ppu, PpuPixelPrioBufs *dstbuf,
   }
 
   PpuPixelPrioBufs layerbuf;
-  ClearBackdrop(&layerbuf);
+  ClearBackdropSpan(ppu, &layerbuf);
   if (PPU_bigTiles(ppu, layer))
     PpuDrawBackgroundBig(ppu, &layerbuf, y, sub, layer, 2, zhi, zlo, mosaic);
   else if (mosaic)
@@ -2150,6 +2185,45 @@ static void PpuDrawBackgrounds(Ppu *ppu, int y, bool sub) {
   }
 }
 
+/* Final RGB for each CGRAM index at the current brightness and clip mask.
+ * Most lines neither touch CGRAM nor change brightness, so the three table
+ * lookups and shifts per pixel collapse to one load. The cache keys on the
+ * full CGRAM, the brightness table and the clip mask by value, so any change
+ * from any source (register write, DMA, state load) rebuilds it; there is no
+ * invalidation hook to miss. */
+typedef struct PpuLineColorCache {
+  const Ppu *owner;
+  uint32 clip_mask;
+  uint16 cgram[0x100];
+  uint8 brightness[32];
+  uint32 rgb[0x100];
+} PpuLineColorCache;
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PPU_THREAD_LOCAL __declspec(thread)
+#else
+#define PPU_THREAD_LOCAL _Thread_local
+#endif
+static PPU_THREAD_LOCAL PpuLineColorCache s_line_color_cache;
+
+static const uint32 *PpuLineColors(Ppu *ppu, uint32 clip_color_mask) {
+  PpuLineColorCache *c = &s_line_color_cache;
+  if (c->owner == ppu && c->clip_mask == clip_color_mask &&
+      memcmp(c->brightness, ppu->brightnessMult, sizeof c->brightness) == 0 &&
+      memcmp(c->cgram, ppu->cgram, sizeof c->cgram) == 0)
+    return c->rgb;
+  c->owner = ppu;
+  c->clip_mask = clip_color_mask;
+  memcpy(c->brightness, ppu->brightnessMult, sizeof c->brightness);
+  memcpy(c->cgram, ppu->cgram, sizeof c->cgram);
+  for (int i = 0; i < 0x100; i++) {
+    uint32 color = ppu->cgram[i];
+    c->rgb[i] = ppu->brightnessMult[color & clip_color_mask] << 16 |
+                ppu->brightnessMult[(color >> 5) & clip_color_mask] << 8 |
+                ppu->brightnessMult[(color >> 10) & clip_color_mask];
+  }
+  return c->rgb;
+}
+
 static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
   const bool perf_enabled = PpuPerfEnabled();
   clock_t perf_start;
@@ -2164,7 +2238,7 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
   }
 
   // Default background is backdrop
-  ClearBackdrop(&ppu->bgBuffers[0]);
+  ClearBackdropSpan(ppu, &ppu->bgBuffers[0]);
 
   // Render main screen
   if (perf_enabled) perf_start = clock();
@@ -2183,7 +2257,7 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
   // Render also the subscreen?
   bool rendered_subscreen = false;
   if (PPU_preventMathMode(ppu) != 3 && PPU_addSubscreen(ppu) && PPU_mathEnabled(ppu)) {
-    ClearBackdrop(&ppu->bgBuffers[1]);
+    ClearBackdropSpan(ppu, &ppu->bgBuffers[1]);
     if (ppu->screenEnabled[1] != 0) {
       if (perf_enabled) perf_start = clock();
       PpuDrawBackgrounds(ppu, y, true);
@@ -2263,25 +2337,35 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
     uint32 fixed_color = ppu->fixedColor;
     if (math_enabled_cur == 0 || fixed_color == 0 && !PPU_halfColor(ppu) && !rendered_subscreen) {
       // Math is disabled (or has no effect), so can avoid the per-pixel maths check
+      const uint32 *line_rgb = PpuLineColors(ppu, clip_color_mask);
+      /* Which main layers survive outside the live world span, as a table
+       * over the 4-bit layer field instead of a per-pixel expression. */
+      bool keep_hud_layer[16];
+      for (int l = 0; l < 16; l++)
+        keep_hud_layer[l] =
+            (hud_full_width && l == 2) ||
+            (anchor_full_width && l == anchor_full_layer) ||
+            (oam_hud_full_width && (l == 4 || l == 6));
+      const uint16 *src_px = ppu->bgBuffers[0].data;
+      /* [left, right) splits into a left part outside the world, the world
+       * span, and a right part outside it; only the outer parts consult the
+       * HUD table. */
+      /* The original do-while always emitted at least one pixel, even for an
+       * empty span; keep that so dst advances identically. */
+      const uint32 end = right > left ? right : left + 1;
+      const uint32 world_lo = hud_world_left > left ? hud_world_left : left;
+      const uint32 world_hi = hud_world_right < end ? hud_world_right : end;
       uint32 i = left;
-      do {
-        uint16 pixel = ppu->bgBuffers[0].data[i];
-        bool outside_world = i < hud_world_left || i >= hud_world_right;
-        const uint8 main_layer = (pixel >> 8) & 0xf;
-        const bool keep_hud =
-            (hud_full_width && main_layer == 2) ||
-            (anchor_full_width && main_layer == anchor_full_layer) ||
-            (oam_hud_full_width &&
-             (main_layer == 4 || main_layer == 6));
-        if (outside_world && !keep_hud) {
-          dst[0] = 0;
-        } else {
-          uint32 color = ppu->cgram[pixel & 0xff];
-          dst[0] = ppu->brightnessMult[color & clip_color_mask] << 16 |
-            ppu->brightnessMult[(color >> 5) & clip_color_mask] << 8 |
-            ppu->brightnessMult[(color >> 10) & clip_color_mask];
-        }
-      } while (dst++, ++i < right);
+      for (; i < end && i < world_lo; i++, dst++) {
+        const uint16 pixel = src_px[i];
+        dst[0] = keep_hud_layer[(pixel >> 8) & 0xf] ? line_rgb[pixel & 0xff] : 0;
+      }
+      for (; i < world_hi; i++, dst++)
+        dst[0] = line_rgb[src_px[i] & 0xff];
+      for (; i < end; i++, dst++) {
+        const uint16 pixel = src_px[i];
+        dst[0] = keep_hud_layer[(pixel >> 8) & 0xf] ? line_rgb[pixel & 0xff] : 0;
+      }
     } else {
       uint8 *half_color_map = PPU_halfColor(ppu) ? ppu->brightnessMultHalf : ppu->brightnessMult;
       // Store this in locals

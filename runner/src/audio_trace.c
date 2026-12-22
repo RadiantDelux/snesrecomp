@@ -131,6 +131,9 @@ static void stats_line(uint32_t ring_fill) {
 }
 
 static void maybe_snap(uint32_t ring_fill) {
+  /* Called for every produced sample; the clock is only worth reading every
+   * 1024 samples (~32 ms) for a once-per-second snapshot. */
+  if (s_stats.produced & 1023u) return;
   uint64_t now = wall_ms();
   if (now - s_last_snap_ms < 1000) return;
   s_last_snap_ms = now;

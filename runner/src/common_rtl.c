@@ -3,6 +3,7 @@
 #include <setjmp.h>
 #include <time.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #ifdef _WIN32
 #include <direct.h>
@@ -1389,6 +1390,62 @@ void RtlAudioSetFastForward(bool active) {
  * both edges; 64 frames (~2 ms) is short enough to be inaudible as a gain
  * change but long enough to remove the click. */
 #define RTL_AUDIO_FADE_FRAMES    64
+/* Band-limited interpolation for the native -> device conversion. The S-DSP
+ * output is bit-exact; this is the only stage between it and the host device,
+ * so it decides how close the result sounds to the console. Linear
+ * interpolation acts as a lowpass that changes with the fractional position
+ * (at half a sample it is -3 dB at 8 kHz and -8 dB at 12 kHz), so the treble
+ * dulls and warbles as the servo drifts the phase. A 32-tap Kaiser-windowed
+ * sinc is flat to about 13 kHz at any phase and reproduces a native sample
+ * exactly whenever the read position lands on one. The cost is about 64
+ * multiply-adds per output frame and a fixed 15-native (0.47 ms) delay. */
+#define RTL_AUDIO_SINC_TAPS      32
+#define RTL_AUDIO_SINC_PHASES    256
+#define RTL_AUDIO_SINC_BETA      8.0
+static float s_sinc_table[(RTL_AUDIO_SINC_PHASES + 1) * RTL_AUDIO_SINC_TAPS];
+static double s_sinc_cutoff = -1.0;
+static const double kRtlPi = 3.14159265358979323846; /* no M_PI on MSVC */
+
+static double rtl_bessel_i0(double x) {
+  double sum = 1.0, term = 1.0;
+  for (int k = 1; k < 64; k++) {
+    term *= (x / (2.0 * k)) * (x / (2.0 * k));
+    sum += term;
+    if (term < sum * 1e-17) break;
+  }
+  return sum;
+}
+
+/* cutoff is relative to the native Nyquist frequency: 1 when the device rate
+ * is at or above the native rate, lower when the conversion decimates. */
+static void rtl_build_sinc_table(double cutoff) {
+  const double half = RTL_AUDIO_SINC_TAPS / 2;
+  const double norm = rtl_bessel_i0(RTL_AUDIO_SINC_BETA);
+  for (int p = 0; p <= RTL_AUDIO_SINC_PHASES; p++) {
+    const double frac = (double)p / RTL_AUDIO_SINC_PHASES;
+    float *row = &s_sinc_table[p * RTL_AUDIO_SINC_TAPS];
+    double sum = 0.0;
+    double taps[RTL_AUDIO_SINC_TAPS];
+    for (int t = 0; t < RTL_AUDIO_SINC_TAPS; t++) {
+      /* Tap t reads native base+t; the output sits at base+half-1+frac. */
+      const double d = (double)t - (half - 1.0) - frac;
+      const double x = d * cutoff;
+      double sinc;
+      if (x == 0.0) sinc = 1.0;
+      else if (cutoff == 1.0 && frac == 0.0) sinc = 0.0; /* exact zeros */
+      else sinc = sin(kRtlPi * x) / (kRtlPi * x);
+      const double w_arg = d / half;
+      const double window = fabs(w_arg) >= 1.0 ? 0.0 :
+          rtl_bessel_i0(RTL_AUDIO_SINC_BETA * sqrt(1.0 - w_arg * w_arg)) / norm;
+      taps[t] = sinc * window;
+      sum += taps[t];
+    }
+    /* Unity gain at DC for every phase, so the phase sweep cannot ripple. */
+    for (int t = 0; t < RTL_AUDIO_SINC_TAPS; t++)
+      row[t] = (float)(taps[t] / sum);
+  }
+  s_sinc_cutoff = cutoff;
+}
 
 static double s_render_phase;      /* fractional native position, carried over */
 static int16 s_render_hold_l;      /* last native delivered — fade anchor and  */
@@ -1480,35 +1537,66 @@ static void rtl_render_native(Dsp *dsp, int16 *out, int frames) {
   /* Natives to advance per output frame: the rate ratio, trimmed by the servo. */
   double ratio = (RTL_AUDIO_NATIVE_RATE / s_render_output_rate) * servo;
 
+  /* Decimating devices need the passband lowered below their Nyquist. */
+  const double cutoff = s_render_output_rate >= RTL_AUDIO_NATIVE_RATE
+      ? 1.0 : 0.95 * s_render_output_rate / RTL_AUDIO_NATIVE_RATE;
+  if (cutoff != s_sinc_cutoff) rtl_build_sinc_table(cutoff);
+
   /* Natives spanned by this request, including the carried phase. The last
-   * output frame interpolates between floor(pos) and floor(pos)+1, so one
-   * extra native must be present. */
+   * output frame reads RTL_AUDIO_SINC_TAPS natives from floor(pos), so those
+   * must all be present. */
   double span = s_render_phase + (double)(frames - 1) * ratio;
-  uint32_t need = (uint32_t)span + 2;
+  uint32_t need = (uint32_t)span + RTL_AUDIO_SINC_TAPS;
 
   int usable = frames;
   if (available < need) {
     /* Starving. Emit every frame we can actually source rather than blanking
      * the whole request — the old behaviour memset the full block even when
      * 533 perfectly good samples were queued. */
-    if (available < 2) {
+    if (available < RTL_AUDIO_SINC_TAPS) {
       usable = 0;
     } else {
-      double max_span = (double)(available - 2) - s_render_phase;
+      double max_span = (double)(available - RTL_AUDIO_SINC_TAPS) -
+                        s_render_phase;
       usable = max_span <= 0.0 ? 0 : (int)(max_span / ratio) + 1;
       if (usable > frames) usable = frames;
     }
+  }
+
+  /* Every native this call can touch, copied once; the per-frame taps then
+   * read a flat buffer instead of making 32 ring calls per output frame. */
+  static int16 s_render_window[(DSP_SAMPLE_RING + RTL_AUDIO_SINC_TAPS) * 2];
+  if (usable > 0) {
+    uint32_t window = (uint32_t)(s_render_phase +
+                                 (double)(usable - 1) * ratio) +
+                      RTL_AUDIO_SINC_TAPS;
+    if (window > available) window = available;
+    dsp_peek_block(dsp, 0, window, s_render_window);
   }
 
   for (int i = 0; i < usable; i++) {
     double pos = s_render_phase + (double)i * ratio;
     uint32_t idx = (uint32_t)pos;
     double frac = pos - (double)idx;
-    int16 l0, r0, l1, r1;
-    dsp_peek(dsp, idx, &l0, &r0);
-    dsp_peek(dsp, idx + 1, &l1, &r1);
-    int16 l = (int16)((double)l0 + ((double)l1 - (double)l0) * frac);
-    int16 r = (int16)((double)r0 + ((double)r1 - (double)r0) * frac);
+    const double phase_pos = frac * RTL_AUDIO_SINC_PHASES;
+    int phase = (int)phase_pos;
+    if (phase >= RTL_AUDIO_SINC_PHASES) phase = RTL_AUDIO_SINC_PHASES - 1;
+    const float blend = (float)(phase_pos - phase);
+    const float *row0 = &s_sinc_table[phase * RTL_AUDIO_SINC_TAPS];
+    const float *row1 = row0 + RTL_AUDIO_SINC_TAPS;
+    float acc_l = 0.0f, acc_r = 0.0f;
+    const int16 *taps = &s_render_window[idx * 2];
+    for (int t = 0; t < RTL_AUDIO_SINC_TAPS; t++) {
+      const float c = row0[t] + (row1[t] - row0[t]) * blend;
+      acc_l += c * (float)taps[t * 2];
+      acc_r += c * (float)taps[t * 2 + 1];
+    }
+    /* The sinc can overshoot full scale on clipped material. */
+    long lv = lrintf(acc_l), rv = lrintf(acc_r);
+    if (lv > 32767) lv = 32767; else if (lv < -32768) lv = -32768;
+    if (rv > 32767) rv = 32767; else if (rv < -32768) rv = -32768;
+    int16 l = (int16)lv;
+    int16 r = (int16)rv;
     /* Fade in out of a starvation episode so the recovery edge is not a step.
      * The fade-out below ends at silence, so this ramps 0 -> signal.
      *

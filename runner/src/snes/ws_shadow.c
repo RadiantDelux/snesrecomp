@@ -34,6 +34,10 @@ typedef struct WsShadowLayer {
   bool registered;
   bool active;
   bool wide;
+  /* 64-row tilemap (BGnSC bit 1): rows 32..63 live in the second screen
+   * pair. Oil Drum Alley's foreground BG1 is 64x64; reading it as 32 rows
+   * folded the lower half onto the upper half (gears in the margin). */
+  bool tall;
   bool fold;      /* periodic fold enabled (composes with world history) */
   bool rawContinuation; /* unresolved margins use valid 64-column map data */
   bool worldSet;  /* WsShadowSetWorld called this frame */
@@ -1122,10 +1126,15 @@ int32_t WsShadowPresentWorldX(int layerIndex, int screenX,
   return (int32_t)layer->worldX + screenX + delta;
 }
 
-/* World y-tile for a map row, using the anchor's 32-row wrap window. */
+/* World y-tile for a map row, using the anchor's 32-row wrap window (a
+ * 64-row window starting 16 rows above the view for a tall map). */
 static uint32_t WorldRowForMapRow(const WsShadowLayer *layer, int row) {
   const unsigned sh = layer->tileShift ? layer->tileShift : 3;
   uint32_t wy0 = layer->captureWorldY >> sh;
+  if (layer->tall) {
+    wy0 = wy0 > 16 ? wy0 - 16 : 0;
+    return wy0 + (uint32_t)((row - (int)(wy0 & 63)) & 63);
+  }
   return wy0 + (uint32_t)((row - (int)(wy0 & 31)) & 31);
 }
 
@@ -1142,11 +1151,12 @@ void WsShadowOnVramWrite(uint16_t wordAdr, uint16_t value) {
     if (!layer->active || !layer->entries)
       continue;
     uint16_t off = (uint16_t)(wordAdr - layer->mapBaseWord);
-    if (off >= (layer->wide ? 0x800 : 0x400))
+    const uint16_t pair = layer->wide ? 0x800 : 0x400;
+    if (off >= (layer->tall ? pair * 2 : pair))
       continue;
     int col =
         (off & 0x1f) | (layer->wide && (off & 0x400) ? 0x20 : 0);
-    int row = (off >> 5) & 0x1f;
+    int row = ((off >> 5) & 0x1f) | (off >= pair ? 0x20 : 0);
     const unsigned sh = layer->tileShift ? layer->tileShift : 3;
     uint32_t k0 = layer->captureWorldX >> (sh + 5);
     uint32_t chunk;
@@ -1895,6 +1905,7 @@ void WsShadowFrame(const struct Ppu *ppu) {
       continue;
 
     layer->wide = PPU_bgTilemapWider(ppu, i) != 0;
+    layer->tall = PPU_bgTilemapHigher(ppu, i) != 0;
     layer->tileShift = PPU_bigTiles(ppu, i) ? 4 : 3;
     layer->worldSet = false;
     if (layer->fold) {
@@ -1954,6 +1965,8 @@ void WsShadowFrame(const struct Ppu *ppu) {
     const uint32_t buf_tx0 = layer->scrollX >> sh;
     const uint32_t buf_ty0 = layer->scrollY >> sh;
     const int x_mask = layer->wide ? 63 : 31;
+    const int y_mask = layer->tall ? 63 : 31;
+    const uint16_t lower_pair = layer->wide ? 0x800 : 0x400;
 
     /*
      * retainHistory BG2: viewport-row Y keys.
@@ -1975,9 +1988,10 @@ void WsShadowFrame(const struct Ppu *ppu) {
       int mapCol = (int)((buf_tx0 + (uint32_t)col) & (uint32_t)x_mask);
       int half = layer->wide && mapCol >= 32;
       for (int row = 0; row < rows; row++) {
-        int mapRow = (int)((buf_ty0 + (uint32_t)row) & 31u);
+        int mapRow = (int)((buf_ty0 + (uint32_t)row) & (uint32_t)y_mask);
         uint16_t word = (uint16_t)(layer->mapBaseWord + (half ? 0x400 : 0) +
-                                   (mapRow << 5) + (mapCol & 31));
+                                   (mapRow >= 32 ? lower_pair : 0) +
+                                   ((mapRow & 31) << 5) + (mapCol & 31));
         const uint16_t tile = ppu->vram[word & 0x7fff];
         if (layer->retainHistory) {
           if (col < kWsLiveMaxCols && row < kWsLiveMaxRows) {
