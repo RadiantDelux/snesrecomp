@@ -61,6 +61,14 @@ struct Dsp {
   // (which serializes from `ram` to end) — savestate layout is unchanged.
   // void* to keep dsp.h free of the shadow header; dsp.c owns the type.
   void *shadow;
+  // Optional per-voice volume by class (host feature; off by default): with
+  // voice_class_adr >= 0, voice i is scaled by
+  // voice_class_gain[apu_ram[voice_class_adr + i] != 0] (256 = unchanged),
+  // read every sample, in the dry mix and the echo input. A game whose sound
+  // driver flags the voices its sound effects hold uses it for separate
+  // music and effect volumes. Outside the saveload region, like `shadow`.
+  int32_t voice_class_adr;
+  int16_t voice_class_gain[2];
   // mirror ram
   uint8_t ram[0x80];
   // 8 channels
@@ -107,6 +115,9 @@ Dsp *dsp_init(uint8_t *ram);
 void dsp_free(Dsp* dsp);
 void dsp_reset(Dsp* dsp);
 void dsp_cycle(Dsp* dsp);
+/* Per-voice volume by class (see Dsp.voice_class_adr). adr < 0 turns it
+ * off; gains are 0..256, 256 unchanged. */
+void dsp_setVoiceClassGain(Dsp* dsp, int adr, int gain0, int gain1);
 uint8_t dsp_read(Dsp* dsp, uint8_t adr);
 void dsp_write(Dsp* dsp, uint8_t adr, uint8_t val);
 /* Native-rate output-ring access. The consumer (RtlRenderAudio) reconciles the

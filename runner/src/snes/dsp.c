@@ -68,7 +68,27 @@ Dsp* dsp_init(uint8_t *ram) {
   Dsp* dsp = calloc(1, sizeof(Dsp));  /* zero padding: saveload/co-sim hash determinism */
   dsp->apu_ram = ram;
   dsp->shadow = dsp_shadow_create();  // opt-in; NULL/disabled unless env set
+  dsp->voice_class_adr = -1;
+  dsp->voice_class_gain[0] = dsp->voice_class_gain[1] = 256;
   return dsp;
+}
+
+void dsp_setVoiceClassGain(Dsp* dsp, int adr, int gain0, int gain1) {
+  if (!dsp) return;
+  gain0 = gain0 < 0 ? 0 : gain0 > 256 ? 256 : gain0;
+  gain1 = gain1 < 0 ? 0 : gain1 > 256 ? 256 : gain1;
+  dsp->voice_class_gain[0] = (int16_t)gain0;
+  dsp->voice_class_gain[1] = (int16_t)gain1;
+  dsp->voice_class_adr = adr >= 0 && adr <= 0xfff8 ? adr : -1;
+}
+
+/* A voice's sample after its class volume; unchanged unless enabled and
+ * below 256. */
+static inline int dsp_voiceSample(const Dsp* dsp, int ch) {
+  const int s = dsp->channel[ch].sampleOut;
+  if (dsp->voice_class_adr < 0) return s;
+  const int g = dsp->voice_class_gain[dsp->apu_ram[dsp->voice_class_adr + ch] != 0];
+  return g >= 256 ? s : (s * g) >> 8;
 }
 
 void dsp_free(Dsp* dsp) {
@@ -141,8 +161,9 @@ void dsp_cycle(Dsp* dsp) {
   int totalR = 0;
   for(int i = 0; i < 8; i++) {
     dsp_cycleChannel(dsp, i);
-    totalL += (dsp->channel[i].sampleOut * dsp->channel[i].volumeL) >> 6;
-    totalR += (dsp->channel[i].sampleOut * dsp->channel[i].volumeR) >> 6;
+    const int s = dsp_voiceSample(dsp, i);
+    totalL += (s * dsp->channel[i].volumeL) >> 6;
+    totalR += (s * dsp->channel[i].volumeR) >> 6;
     totalL = totalL < -0x8000 ? -0x8000 : (totalL > 0x7fff ? 0x7fff : totalL); // clamp 16-bit
     totalR = totalR < -0x8000 ? -0x8000 : (totalR > 0x7fff ? 0x7fff : totalR); // clamp 16-bit
   }
@@ -224,8 +245,9 @@ static void dsp_handleEcho(Dsp* dsp, int* outputL, int* outputR) {
   int inL = 0, inR = 0;
   for(int i = 0; i < 8; i++) {
     if(dsp->channel[i].echoEnable) {
-      inL += (dsp->channel[i].sampleOut * dsp->channel[i].volumeL) >> 6;
-      inR += (dsp->channel[i].sampleOut * dsp->channel[i].volumeR) >> 6;
+      const int s = dsp_voiceSample(dsp, i);
+      inL += (s * dsp->channel[i].volumeL) >> 6;
+      inR += (s * dsp->channel[i].volumeR) >> 6;
       inL = inL < -0x8000 ? -0x8000 : (inL > 0x7fff ? 0x7fff : inL); // clamp 16-bit
       inR = inR < -0x8000 ? -0x8000 : (inR > 0x7fff ? 0x7fff : inR); // clamp 16-bit
     }
